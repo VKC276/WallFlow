@@ -757,6 +757,21 @@
       width: 100%; height: 70vh; min-height: 420px; margin: 12px 0;
       border: 1px solid var(--line); border-radius: 12px; background: #fff;
     }
+    .verif-pdf-viewer {
+      width: 100%; max-height: min(75vh, 820px); min-height: 280px; margin: 12px 0;
+      border: 1px solid var(--line); border-radius: 12px;
+      background: color-mix(in srgb, var(--surface-2) 70%, #111);
+      overflow: auto; -webkit-overflow-scrolling: touch;
+      padding: 10px; display: grid; gap: 10px; justify-items: center;
+    }
+    .verif-pdf-viewer canvas {
+      display: block; width: 100%; height: auto;
+      max-width: 100%; background: #fff; border-radius: 4px;
+      box-shadow: 0 1px 0 color-mix(in srgb, #000 18%, transparent);
+    }
+    .verif-pdf-viewer-status {
+      margin: 0; padding: 28px 14px; color: var(--muted); text-align: center; font-size: 0.9rem;
+    }
     .verif-actions {
       display: grid;
       gap: 14px;
@@ -9956,7 +9971,7 @@ function renderVerifReview_(item, pendingCount) {
   setUtlaggHash_(item.id);
   const sent = item.status === "sent";
   const frame = item.downloadUrl
-    ? `<iframe class="verif-review-frame" title="Underlag" src="${escapeHtml_(item.downloadUrl)}"></iframe>`
+    ? `<div class="verif-pdf-viewer" id="verif-pdf-viewer" aria-label="Underlag"><p class="verif-pdf-viewer-status mb-0">Laddar PDF…</p></div>`
     : `<p class="small mb-3" style="color:var(--muted);">PDF:en visas här när den är sparad.</p>`;
   const send = sent
     ? `<p class="small mb-0" style="color:var(--muted);">Skickad till bokföringsinkorgen.</p>`
@@ -9985,6 +10000,68 @@ function renderVerifReview_(item, pendingCount) {
         ${remove}
       </div>
     </div>`;
+  if (item.downloadUrl) mountVerifPdfViewer_(item.downloadUrl);
+}
+const PDFJS_CDN_ = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build";
+let pdfJsLoadPromise_ = null;
+function ensurePdfJs_() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (pdfJsLoadPromise_) return pdfJsLoadPromise_;
+  pdfJsLoadPromise_ = new Promise((resolve, reject) => {
+    const s = document.createElement("script");
+    s.src = PDFJS_CDN_ + "/pdf.min.js";
+    s.onload = () => {
+      if (!window.pdfjsLib) return reject(new Error("PDF-visaren kunde inte laddas"));
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = PDFJS_CDN_ + "/pdf.worker.min.js";
+      resolve(window.pdfjsLib);
+    };
+    s.onerror = () => reject(new Error("PDF-visaren kunde inte laddas"));
+    document.head.appendChild(s);
+  });
+  return pdfJsLoadPromise_;
+}
+async function mountVerifPdfViewer_(url) {
+  const host = document.getElementById("verif-pdf-viewer");
+  if (!host || !url) return;
+  const token = String(Date.now());
+  host.dataset.renderToken = token;
+  host.innerHTML = `<p class="verif-pdf-viewer-status mb-0">Laddar PDF…</p>`;
+  try {
+    const pdfjs = await ensurePdfJs_();
+    if (host.dataset.renderToken !== token) return;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error("Kunde inte hämta PDF:en");
+    const data = new Uint8Array(await res.arrayBuffer());
+    if (host.dataset.renderToken !== token) return;
+    const doc = await pdfjs.getDocument({ data }).promise;
+    if (host.dataset.renderToken !== token) return;
+    host.innerHTML = "";
+    const maxCssWidth = Math.max(240, Math.floor(host.clientWidth || host.offsetWidth || 320));
+    const dpr = Math.min(2.5, window.devicePixelRatio || 1);
+    for (let pageNo = 1; pageNo <= doc.numPages; pageNo++) {
+      if (host.dataset.renderToken !== token) return;
+      const page = await doc.getPage(pageNo);
+      const base = page.getViewport({ scale: 1 });
+      const scale = maxCssWidth / base.width;
+      const viewport = page.getViewport({ scale: scale * dpr });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.floor(viewport.width));
+      canvas.height = Math.max(1, Math.floor(viewport.height));
+      canvas.style.width = Math.floor(base.width * scale) + "px";
+      canvas.style.height = Math.floor(base.height * scale) + "px";
+      canvas.setAttribute("aria-label", "Sida " + pageNo + " av " + doc.numPages);
+      host.appendChild(canvas);
+      const ctx = canvas.getContext("2d", { alpha: false });
+      await page.render({ canvasContext: ctx, viewport }).promise;
+    }
+    if (!host.childElementCount) {
+      host.innerHTML = `<p class="verif-pdf-viewer-status mb-0">PDF:en är tom.</p>`;
+    }
+  } catch (err) {
+    if (host.dataset.renderToken !== token) return;
+    const msg = String(err && err.message ? err.message : err);
+    host.innerHTML = `<p class="verif-pdf-viewer-status mb-0">${escapeHtml_(msg)}. Använd Ladda ner underlag.</p>`;
+  }
 }
 function rejectVerifUnderlag_(id) {
   const reasonEl = document.getElementById("verif-reject-reason");
