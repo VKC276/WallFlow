@@ -9131,6 +9131,8 @@ function saveTimeSettings_() {
 }
 
 const VERIF_PROFILE_KEY_ = "wallflow_verif_profile_v1";
+const VERIF_IMG_MAX_SIDE_ = 2400;
+const VERIF_JPEG_QUALITY_ = 0.92;
 let verifFiles_ = [];
 let verifFilePreviewUrls_ = [];
 let verifPreviewUrl_ = "";
@@ -9423,8 +9425,8 @@ function renderVerifForm_(data) {
       <h3>Kvitton</h3>
       <p class="small mb-3" style="color:var(--muted);">Ta foto på kvittot, eller välj PDF/bild. De läggs efter försättsbladet.</p>
       <div class="position-relative">
-        <input id="verif-camera" class="file-input-ios" type="file" accept="image/*" capture="environment" onchange="onVerifFiles_(event)">
-        <input id="verif-files" class="file-input-ios" type="file" accept="image/*,application/pdf,.pdf" multiple onchange="onVerifFiles_(event)">
+        <input id="verif-camera" class="file-input-ios" type="file" accept="image/*,image/heic,image/heif,.heic,.heif" capture="environment" onchange="onVerifFiles_(event)">
+        <input id="verif-files" class="file-input-ios" type="file" accept="image/*,image/heic,image/heif,.heic,.heif,application/pdf,.pdf" multiple onchange="onVerifFiles_(event)">
       </div>
       <div class="d-flex verif-file-actions flex-wrap mb-2">
         <button class="btn btn-accent" type="button" onclick="openVerifCamera_()">Ta foto</button>
@@ -9620,20 +9622,23 @@ function captureVerifFrameFile_(video) {
     sx = Math.round((vw - sw) / 2);
     sy = Math.round((vh - sh) / 2);
   }
-  const maxSide = 1600;
+  const maxSide = VERIF_IMG_MAX_SIDE_;
   const scale = Math.min(1, maxSide / Math.max(sw, sh));
   const canvas = document.createElement("canvas");
   canvas.width = Math.max(1, Math.round(sw * scale));
   canvas.height = Math.max(1, Math.round(sh * scale));
   const ctx = canvas.getContext("2d");
   if (!ctx) return Promise.reject(new Error("Kunde inte ta foto"));
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = "high";
   ctx.drawImage(video, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
   return new Promise((resolve, reject) => {
     canvas.toBlob((blob) => {
       if (!blob) return reject(new Error("Kunde inte ta foto"));
       const file = new File([blob], "kvitto-" + Date.now() + ".jpg", { type: "image/jpeg" });
+      file._verifOriented = true;
       resolve(file);
-    }, "image/jpeg", 0.86);
+    }, "image/jpeg", VERIF_JPEG_QUALITY_);
   });
 }
 
@@ -9659,9 +9664,20 @@ async function captureVerifPhoto_() {
 function onVerifFiles_(ev) {
   const list = ev && ev.target && ev.target.files;
   if (!list) return;
-  for (const file of list) verifFiles_.push(file);
+  let added = 0;
+  let skipped = 0;
+  for (const file of list) {
+    if (isVerifPdfFile_(file) || isVerifImageFile_(file)) {
+      verifFiles_.push(file);
+      added += 1;
+    } else {
+      skipped += 1;
+    }
+  }
   ev.target.value = "";
   renderVerifFileList_();
+  if (skipped && !added) showToast("Filen stöds inte — välj PDF eller bild");
+  else if (skipped) showToast("En eller flera filer hoppades över (inte PDF/bild)");
 }
 function isVerifPdfFile_(file) {
   const mime = String((file && file.type) || "").toLowerCase();
@@ -9669,7 +9685,15 @@ function isVerifPdfFile_(file) {
   return mime === "application/pdf" || name.endsWith(".pdf");
 }
 function isVerifImageFile_(file) {
-  return String((file && file.type) || "").toLowerCase().startsWith("image/");
+  const mime = String((file && file.type) || "").toLowerCase();
+  if (mime.startsWith("image/")) return true;
+  const name = String((file && file.name) || "").toLowerCase();
+  return /\.(jpe?g|png|gif|webp|heic|heif|bmp|tif?f)$/i.test(name);
+}
+function isVerifHeicFile_(file) {
+  const mime = String((file && file.type) || "").toLowerCase();
+  const name = String((file && file.name) || "").toLowerCase();
+  return mime.includes("heic") || mime.includes("heif") || name.endsWith(".heic") || name.endsWith(".heif");
 }
 function revokeVerifFilePreviewUrls_() {
   (verifFilePreviewUrls_ || []).forEach((u) => {
@@ -10192,34 +10216,71 @@ function wrapPdfText_(font, text, size, maxWidth) {
   if (line) lines.push(line);
   return lines.length ? lines : [""];
 }
-async function fileToJpegBytes_(file) {
+async function loadVerifImageSource_(file) {
+  if (typeof createImageBitmap === "function") {
+    try {
+      return await createImageBitmap(file, { imageOrientation: "from-image" });
+    } catch (_) {
+      /* fall through — t.ex. HEIC i vissa browsers */
+    }
+  }
   const url = URL.createObjectURL(file);
   try {
-    const img = await new Promise((resolve, reject) => {
+    return await new Promise((resolve, reject) => {
       const el = new Image();
       el.onload = () => resolve(el);
       el.onerror = () => reject(new Error("Kunde inte läsa bilden " + (file.name || "")));
       el.src = url;
     });
-    const max = 1600;
-    let w = img.naturalWidth || 1;
-    let h = img.naturalHeight || 1;
-    const scale = Math.min(1, max / Math.max(w, h));
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+async function fileToJpegBytes_(file) {
+  const mime = String((file && file.type) || "").toLowerCase();
+  const name = String((file && file.name) || "").toLowerCase();
+  const alreadyJpeg = mime === "image/jpeg" || name.endsWith(".jpg") || name.endsWith(".jpeg");
+  let source;
+  try {
+    source = await loadVerifImageSource_(file);
+  } catch (err) {
+    if (isVerifHeicFile_(file)) {
+      throw new Error("HEIC från iPhone kunde inte läsas. Ta fotot i appen, eller exportera som JPEG från Bilder.");
+    }
+    throw err;
+  }
+  try {
+    let w = source.width || source.naturalWidth || 1;
+    let h = source.height || source.naturalHeight || 1;
+    const needsResize = Math.max(w, h) > VERIF_IMG_MAX_SIDE_;
+    if (alreadyJpeg && file._verifOriented && !needsResize) {
+      return new Uint8Array(await file.arrayBuffer());
+    }
+    const scale = Math.min(1, VERIF_IMG_MAX_SIDE_ / Math.max(w, h));
     w = Math.max(1, Math.round(w * scale));
     h = Math.max(1, Math.round(h * scale));
     const canvas = document.createElement("canvas");
     canvas.width = w;
     canvas.height = h;
     const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Kunde inte konvertera bilden");
     ctx.fillStyle = "#fff";
     ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0, w, h);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(source, 0, 0, w, h);
     const blob = await new Promise((resolve, reject) => {
-      canvas.toBlob((b) => b ? resolve(b) : reject(new Error("Kunde inte konvertera bilden")), "image/jpeg", 0.82);
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("Kunde inte konvertera bilden"))),
+        "image/jpeg",
+        VERIF_JPEG_QUALITY_
+      );
     });
     return new Uint8Array(await blob.arrayBuffer());
   } finally {
-    URL.revokeObjectURL(url);
+    if (source && typeof source.close === "function") {
+      try { source.close(); } catch (_) { /* ignore */ }
+    }
   }
 }
 async function buildVerifPdf_(payload, files) {
